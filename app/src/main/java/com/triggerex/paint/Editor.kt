@@ -230,6 +230,11 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
                 leaveAfterSave = null
                 message = e.message ?: "Something went wrong"
             } finally {
+                if (adjusting == null && layerPreview != null) {
+                    // The adjustment is now part of the pixels (or failed), so its preview has done its job.
+                    layerPreview = null
+                    viewport?.redraw(null)
+                }
                 busy = false
             }
         }
@@ -830,8 +835,9 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
     fun finishAdjusting(apply: Boolean) {
         val a = adjusting ?: return
         adjusting = null
-        showAdjustments(Adjustments())
+        // The preview stays up until the real thing replaces it, see [heavy].
         if (apply && !a.isIdentity) a.matrix().let { m -> effect { PixelOps.filter(it, m) } }
+        else showAdjustments(Adjustments())
     }
 
     fun clearImage() = restructure(fit = false) { s ->

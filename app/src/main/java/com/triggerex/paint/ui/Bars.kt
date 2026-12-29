@@ -210,6 +210,8 @@ fun OptionsBar(editor: Editor) {
 
 @Composable
 private fun ToolOptions(editor: Editor) {
+    // Compose skips this function while `editor` is the same object, so it has to watch for changes itself.
+    editor.version
     when (editor.tool) {
         Tool.SELECT, Tool.FREE_SELECT -> {
             Toggle(Tool.SELECT.icon, "Rectangle selection", editor.tool == Tool.SELECT) { editor.chooseTool(Tool.SELECT) }
