@@ -53,6 +53,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.print.PrintHelper
 import com.triggerex.paint.Editor
+import com.triggerex.paint.Leave
 import com.triggerex.paint.R
 import com.triggerex.paint.io.ImageIo
 import com.triggerex.paint.io.SaveFormat
@@ -69,7 +70,7 @@ private class CreateFile : ActivityResultContract<SaveFormat, Uri?>() {
 }
 
 /** Dialogs and panels, at most one of which is open. */
-enum class Panel { NONE, NEW, SAVE_AS, RESIZE, PROPERTIES, ADJUST, LAYERS, COLOR }
+enum class Panel { NONE, NEW, SAVE_AS, RESIZE, PROPERTIES, LAYERS, COLOR }
 
 /** Commands that need another app or a dialog, for use by menus. */
 class Actions(
@@ -93,9 +94,6 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var pastingPhoto by rememberSaveable { mutableStateOf(false) }
     var saveFormat by rememberSaveable { mutableStateOf(SaveFormat.PNG) }
-    /** What to do once unsaved work has been saved or given up. */
-    var guarded by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var afterSave by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val openImage = rememberLauncherForActivityResult(PickVisualMedia()) { it?.let(editor::open) }
     val pasteImage = rememberLauncherForActivityResult(PickVisualMedia()) { it?.let(editor::pasteFrom) }
@@ -105,9 +103,7 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
     }
     val createContract = remember { CreateFile() }
     val createFile = rememberLauncherForActivityResult(createContract) { uri ->
-        val next = afterSave
-        afterSave = null
-        if (uri != null) editor.saveAs(uri, saveFormat) { next?.invoke() }
+        if (uri != null) editor.saveAs(uri, saveFormat) else editor.stay()
     }
 
     fun launch(what: String, block: () -> Unit) = try {
@@ -120,7 +116,6 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
         ImageIo.cameraFile(activity).delete()
         launch("camera") { camera.launch(ImageIo.cameraUri(activity)) }
     }
-    fun guard(action: () -> Unit) { if (editor.isDirty) guarded = action else action() }
     fun askWhere(format: SaveFormat) {
         saveFormat = format
         createContract.name = editor.suggestedName()
@@ -129,12 +124,12 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
     val images = PickVisualMediaRequest(PickVisualMedia.ImageOnly)
 
     val actions = Actions(
-        takePhoto = { guard { startCamera(false) } },
+        takePhoto = { editor.leave(Leave.TAKE_PHOTO) },
         pastePhoto = { startCamera(true) },
-        openPicture = { guard { launch("photo") { openImage.launch(images) } } },
-        openFile = { guard { launch("file") { openDocument.launch(arrayOf("*/*")) } } },
+        openPicture = { editor.leave(Leave.OPEN_PICTURE) },
+        openFile = { editor.leave(Leave.OPEN_FILE) },
         pasteFrom = { launch("photo") { pasteImage.launch(images) } },
-        new = { guard { panel = Panel.NEW } },
+        new = { editor.leave(Leave.NEW) },
         save = { editor.save({ askWhere(editor.saveFormat) }) },
         share = {
             editor.share { uri, mime ->
@@ -156,7 +151,18 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
     LaunchedEffect(incoming, editor.ready) {
         if (incoming != null && editor.ready) {
             incomingHandled()
-            guard { editor.open(incoming) }
+            editor.leave(Leave.OPEN_URI, incoming)
+        }
+    }
+    LaunchedEffect(editor.leaving) {
+        val request = editor.leaving ?: return@LaunchedEffect
+        editor.leaveHandled()
+        when (request.action) {
+            Leave.NEW -> panel = Panel.NEW
+            Leave.TAKE_PHOTO -> startCamera(false)
+            Leave.OPEN_PICTURE -> launch("photo") { openImage.launch(images) }
+            Leave.OPEN_FILE -> launch("file") { openDocument.launch(arrayOf("*/*")) }
+            Leave.OPEN_URI -> request.uri?.let(editor::open)
         }
     }
     LaunchedEffect(fullscreen) {
@@ -172,11 +178,9 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
 
     editor.version // Selection state is not observable by itself.
     BackHandler(fullscreen) { fullscreen = false }
-    BackHandler(panel != Panel.NONE) {
-        if (panel == Panel.ADJUST) editor.previewAdjustments(null)
-        panel = Panel.NONE
-    }
+    BackHandler(panel != Panel.NONE) { panel = Panel.NONE }
     BackHandler(editor.floating != null || editor.marquee != null) { editor.settle() }
+    BackHandler(editor.adjusting != null) { editor.finishAdjusting(false) }
 
     @Composable
     fun CanvasArea(modifier: Modifier) = Box(modifier.clipToBounds()) {
@@ -200,16 +204,17 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
                 val lower: @Composable () -> Unit = {
                     when {
                         editor.editingText -> TextPanel(editor)
-                        panel == Panel.ADJUST -> AdjustPanel(editor) { panel = Panel.NONE }
+                        editor.adjusting != null -> AdjustPanel(editor)
                         panel == Panel.LAYERS -> LayersPanel(editor) { panel = Panel.NONE }
                         else -> OptionsBar(editor)
                     }
                 }
                 Column(Modifier.fillMaxSize()) {
-                    TopBar(editor, actions)
+                    // Other commands wait until the adjustment is applied or cancelled.
+                    if (editor.adjusting == null) TopBar(editor, actions)
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     if (wide) Row(Modifier.weight(1f)) {
-                        ToolStrip(editor, vertical = true)
+                        if (editor.adjusting == null) ToolStrip(editor, vertical = true)
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             CanvasArea(Modifier.weight(1f).fillMaxWidth())
                             lower()
@@ -219,7 +224,7 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
                         CanvasArea(Modifier.weight(1f).fillMaxWidth())
                         if (editor.showStatus) StatusBar(editor)
                         lower()
-                        if (!editor.editingText && panel != Panel.ADJUST && panel != Panel.LAYERS) {
+                        if (!editor.editingText && editor.adjusting == null && panel != Panel.LAYERS) {
                             PaletteStrip(editor, vertical = false) { panel = Panel.COLOR }
                             ToolStrip(editor, vertical = false)
                         }
@@ -247,15 +252,9 @@ fun PaintApp(editor: Editor, incoming: Uri?, incomingHandled: () -> Unit) {
         else -> {}
     }
     if (editor.showWelcome && panel == Panel.NONE) WelcomeDialog(editor, actions)
-    guarded?.let { action ->
-        UnsavedDialog(
-            save = {
-                guarded = null
-                afterSave = action
-                editor.save({ askWhere(editor.saveFormat) }) { afterSave = null; action() }
-            },
-            discard = { guarded = null; action() },
-            cancel = { guarded = null },
-        )
-    }
+    if (editor.askingToLeave != null) UnsavedDialog(
+        save = { editor.answerLeave(true) { askWhere(editor.saveFormat) } },
+        discard = { editor.answerLeave(false) {} },
+        cancel = editor::stay,
+    )
 }

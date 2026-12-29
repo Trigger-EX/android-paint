@@ -19,6 +19,7 @@ import java.util.zip.ZipOutputStream
 /** Layered storage: a zip of PNGs for project files, and a folder of raw pixels for the fast autosave. */
 object ProjectIo {
     private const val META = "paint.json"
+    private const val BAND = 64
 
     private fun meta(state: DocState) = JSONObject().apply {
         put("version", 1)
@@ -75,16 +76,31 @@ object ProjectIo {
         return build(meta ?: throw IOException("This is not a Paint project")) { images[it] }
     }
 
+    /** Visits a picture in strips of rows, so a large photo never needs a second full-size buffer. */
+    private inline fun bands(w: Int, h: Int, visit: (y: Int, rows: Int, px: IntArray, buf: ByteBuffer) -> Unit) {
+        val px = IntArray(w * BAND)
+        val buf = ByteBuffer.allocateDirect(w * BAND * 4)
+        for (y in 0 until h step BAND) {
+            val rows = minOf(BAND, h - y)
+            buf.clear()
+            buf.limit(rows * w * 4)
+            visit(y, rows, px, buf)
+        }
+    }
+
     /** Writes to a temporary folder first, so an interrupted save never replaces a good one. */
     fun writeFolder(dir: File, state: DocState, extra: JSONObject) {
         val tmp = File(dir.path + ".tmp")
         tmp.deleteRecursively()
         if (!tmp.mkdirs()) throw IOException("Cannot create ${tmp.path}")
         state.layers.forEachIndexed { i, l ->
-            val buf = ByteBuffer.allocateDirect(l.bitmap.byteCount)
-            l.bitmap.copyPixelsToBuffer(buf)
-            buf.flip()
-            File(tmp, "layer$i.raw").outputStream().channel.use { ch -> while (buf.hasRemaining()) ch.write(buf) }
+            File(tmp, "layer$i.raw").outputStream().channel.use { ch ->
+                bands(state.width, state.height) { y, rows, px, buf ->
+                    l.bitmap.getPixels(px, 0, state.width, 0, y, state.width, rows)
+                    buf.asIntBuffer().put(px, 0, rows * state.width)
+                    while (buf.hasRemaining()) ch.write(buf)
+                }
+            }
         }
         File(tmp, META).writeText(meta(state).put("extra", extra).toString())
         dir.deleteRecursively()
@@ -101,10 +117,16 @@ object ProjectIo {
         val state = build(meta) { i ->
             val raw = File(source, "layer$i.raw")
             if (raw.length() != w * h * 4L) null else {
-                val buf = ByteBuffer.allocateDirect(w * h * 4)
-                raw.inputStream().channel.use { ch -> while (buf.hasRemaining() && ch.read(buf) >= 0) Unit }
-                buf.flip()
-                newBitmap(w, h).also { it.copyPixelsFromBuffer(buf) }
+                newBitmap(w, h).also { bitmap ->
+                    raw.inputStream().channel.use { ch ->
+                        bands(w, h) { y, rows, px, buf ->
+                            while (buf.hasRemaining()) if (ch.read(buf) < 0) throw IOException("The autosave is cut short")
+                            buf.flip()
+                            buf.asIntBuffer().get(px, 0, rows * w)
+                            bitmap.setPixels(px, 0, w, 0, y, w, rows)
+                        }
+                    }
+                }
             }
         }
         return state to meta.getJSONObject("extra")

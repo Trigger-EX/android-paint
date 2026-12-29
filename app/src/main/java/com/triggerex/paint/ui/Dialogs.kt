@@ -227,7 +227,7 @@ fun PropertiesDialog(editor: Editor, close: () -> Unit) {
     FormDialog("Image properties", editor.sizeProblem(pw, ph), "Apply", close, {
         if (pw != s.width || ph != s.height) editor.setCanvasSize(pw, ph)
     }) {
-        Text("${editor.fileName ?: "Not saved yet"}\n${s.width} × ${s.height} px, %.1f megapixels, ${s.layers.size} ${if (s.layers.size == 1) "layer" else "layers"}".format(s.width * s.height / 1e6))
+        Text("${editor.fileName ?: "Not saved yet"}\n${s.width} × ${s.height} px, ${"%.1f".format(s.width * s.height / 1e6)} megapixels, ${s.layers.size} ${if (s.layers.size == 1) "layer" else "layers"}")
         Text("Canvas size. This adds or cuts off space at the right and bottom; the picture itself is not scaled.", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             NumberField("Width (px)", w, Modifier.weight(1f)) { w = it }
@@ -316,10 +316,10 @@ private fun PanelFrame(title: String, cancel: (() -> Unit)?, done: () -> Unit, c
     }
 
 @Composable
-fun AdjustPanel(editor: Editor, close: () -> Unit) {
-    var a by remember { mutableStateOf(Adjustments()) }
-    fun set(v: Adjustments) { a = v; editor.previewAdjustments(v) }
-    PanelFrame("Adjust photo", { editor.previewAdjustments(null); close() }, { editor.applyAdjustments(a); close() }) {
+fun AdjustPanel(editor: Editor) {
+    val a = editor.adjusting ?: return
+    val set = editor::previewAdjustments
+    PanelFrame("Adjust photo", { editor.finishAdjusting(false) }, { editor.finishAdjusting(true) }) {
         Column(Modifier.heightIn(max = 250.dp).verticalScroll(rememberScrollState())) {
             @Composable
             fun Line(label: String, v: Float, change: (Float) -> Unit) = Row(verticalAlignment = Alignment.CenterVertically) {

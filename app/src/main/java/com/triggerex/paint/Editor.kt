@@ -70,6 +70,10 @@ enum class Tool(val label: String, val icon: Int) {
     val selects get() = this == SELECT || this == FREE_SELECT
 }
 
+/** Something that replaces the current drawing, so unsaved work has to be dealt with first. */
+enum class Leave { NEW, TAKE_PHOTO, OPEN_PICTURE, OPEN_FILE, OPEN_URI }
+class LeaveRequest(val action: Leave, val uri: Uri? = null)
+
 /** A selected area whose pixels are still part of the layer. */
 class Marquee(val path: Path, val isRect: Boolean) {
     val bounds = RectF().also { path.computeBounds(it, true) }
@@ -161,6 +165,17 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
         private set
     var layerPreview: ColorMatrixColorFilter? = null
         private set
+    /** Slider positions while the Adjust panel is open, null when it is closed. */
+    var adjusting by mutableStateOf<Adjustments?>(null)
+        private set
+
+    /** Waiting for the user to answer "Save your changes?". */
+    var askingToLeave by mutableStateOf<LeaveRequest?>(null)
+        private set
+    /** Cleared to go ahead; the UI carries it out and calls [leaveHandled]. */
+    var leaving by mutableStateOf<LeaveRequest?>(null)
+        private set
+    private var leaveAfterSave: LeaveRequest? = null
     var viewport: Viewport? = null
 
     // The file "Save" writes to.
@@ -179,7 +194,8 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
     init {
         heavy {
             val restored = withContext(Dispatchers.IO) {
-                try { ProjectIo.readFolder(autosaveDir) } catch (_: Exception) { null }
+                // An earlier instance of the app may still be writing it.
+                autosaveLock.withLock { try { ProjectIo.readFolder(autosaveDir) } catch (_: Throwable) { null } }
             }
             if (restored != null) {
                 val (state, extra) = restored
@@ -206,10 +222,12 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
             try {
                 block()
             } catch (_: OutOfMemoryError) {
+                leaveAfterSave = null
                 message = "Not enough memory for that. Try a smaller picture or fewer layers."
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                leaveAfterSave = null
                 message = e.message ?: "Something went wrong"
             } finally {
                 busy = false
@@ -234,6 +252,7 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
         liftEdit = null
         stroke = null
         layerPreview = null
+        adjusting = null
         editingText = false
         doc = Document(state, undoBudget)
         savedRevision = doc.revision
@@ -312,11 +331,30 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
     private fun markSaved() {
         savedRevision = if (floating == null) doc.revision else -1
         restoredDirty = false
+        // The next autosave must record that the work is saved, and where.
+        autosaved = null
+        leaving = leaveAfterSave
+        leaveAfterSave = null
         version++
     }
 
+    /** Asks about unsaved changes when there are any, then lets the UI go ahead through [leaving]. */
+    fun leave(action: Leave, uri: Uri? = null) {
+        val request = LeaveRequest(action, uri)
+        if (isDirty) askingToLeave = request else leaving = request
+    }
+
+    fun answerLeave(save: Boolean, askWhere: () -> Unit) {
+        val request = askingToLeave
+        askingToLeave = null
+        if (save) { leaveAfterSave = request; save(askWhere) } else leaving = request
+    }
+
+    fun stay() { askingToLeave = null; leaveAfterSave = null }
+    fun leaveHandled() { leaving = null }
+
     /** Saves to the current file, or as a new picture in the gallery. [askWhere] is the fallback on old Android. */
-    fun save(askWhere: () -> Unit, then: () -> Unit = {}) {
+    fun save(askWhere: () -> Unit) {
         val target = fileUri
         if (target == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return askWhere()
         settle()
@@ -338,11 +376,10 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
                 message = "Saved to your gallery, in Pictures/Paint" + if (state.layers.size > 1) ". To keep the layers, use Save as > Paint project." else ""
             }
             markSaved()
-            then()
         }
     }
 
-    fun saveAs(uri: Uri, format: SaveFormat, then: () -> Unit = {}) {
+    fun saveAs(uri: Uri, format: SaveFormat) {
         settle()
         heavy {
             withContext(Dispatchers.IO) {
@@ -358,7 +395,6 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
             fileName = withContext(Dispatchers.IO) { ImageIo.displayName(app, uri) }?.substringBeforeLast('.') ?: fileName
             message = "Saved"
             markSaved()
-            then()
         }
     }
 
@@ -380,7 +416,7 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
         message = "Wallpaper set"
     }
 
-    private var autosaved: Triple<Document, Long, Any?>? = null
+    @Volatile private var autosaved: Triple<Document, Long, Any?>? = null
 
     /** Called when the app leaves the screen: Android may close it at any time after that. */
     fun autosave() {
@@ -394,7 +430,7 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
             .put("dirty", isDirty).put("color1", color1).put("color2", color2)
         autosaveScope.launch {
             autosaveLock.withLock {
-                try { ProjectIo.writeFolder(autosaveDir, state, extra) } catch (_: Exception) { autosaved = null }
+                try { ProjectIo.writeFolder(autosaveDir, state, extra) } catch (_: Throwable) { autosaved = null }
             }
         }
     }
@@ -702,6 +738,11 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
 
     fun resize(w: Int, h: Int, skewH: Float, skewV: Float) {
         val skewed = skewH != 0f || skewV != 0f
+        if (skewed) {
+            val r = RectF(0f, 0f, w.toFloat(), h.toFloat())
+            PixelOps.skew(skewH, skewV).mapRect(r)
+            sizeProblem(r.width().roundToInt(), r.height().roundToInt())?.let { message = it; return }
+        }
         val sel = lift()
         if (sel != null) {
             if (!skewed) { sel.w = w.toFloat(); sel.h = h.toFloat(); changed(); return }
@@ -714,11 +755,6 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
                 changed()
             }
             return
-        }
-        if (skewed) {
-            val r = RectF(0f, 0f, w.toFloat(), h.toFloat())
-            PixelOps.skew(skewH, skewV).mapRect(r)
-            sizeProblem(r.width().roundToInt(), r.height().roundToInt())?.let { message = it; return }
         }
         restructure { s ->
             s.mapLayers { i, b ->
@@ -771,17 +807,31 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
     fun invertColors() = effect { PixelOps.filter(it, Adjustments.INVERT) }
     fun blackAndWhite() = effect(PixelOps::blackAndWhite)
 
-    fun previewAdjustments(a: Adjustments?) {
-        val filter = a?.takeIf { !it.isIdentity }?.let { ColorMatrixColorFilter(it.matrix()) }
+    /** Opens the Adjust panel, for the selection when there is one and the active layer otherwise. */
+    fun startAdjusting() {
         if (floating != null && floating !is FloatingBitmap) settle()
-        val sel = lift()
+        lift()
+        adjusting = Adjustments()
+        changed()
+    }
+
+    fun previewAdjustments(a: Adjustments) {
+        adjusting = a
+        showAdjustments(a)
+    }
+
+    private fun showAdjustments(a: Adjustments) {
+        val filter = if (a.isIdentity) null else ColorMatrixColorFilter(a.matrix())
+        val sel = floating as? FloatingBitmap
         if (sel != null) sel.filter = filter else layerPreview = filter
         changed()
     }
 
-    fun applyAdjustments(a: Adjustments) {
-        layerPreview = null
-        if (a.isIdentity) previewAdjustments(null) else a.matrix().let { m -> effect { PixelOps.filter(it, m) } }
+    fun finishAdjusting(apply: Boolean) {
+        val a = adjusting ?: return
+        adjusting = null
+        showAdjustments(Adjustments())
+        if (apply && !a.isIdentity) a.matrix().let { m -> effect { PixelOps.filter(it, m) } }
     }
 
     fun clearImage() = restructure(fit = false) { s ->
@@ -870,7 +920,10 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
     fun pointerDown(x: Float, y: Float, unit: Float) {
         pointerUp(true)
         track(x, y)
-        if (grabObject(x, y, unit)) return
+        if (!grabObject(x, y, unit)) startTool(x, y, unit)
+    }
+
+    private fun startTool(x: Float, y: Float, unit: Float) {
         when (tool) {
             Tool.PENCIL, Tool.BRUSH, Tool.ERASER -> startStroke(x, y)
             Tool.SELECT -> startRectSelection(x, y)
@@ -925,11 +978,11 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
                 points.points.lastIndex
             }
             else -> {
-                val wasText = target is FloatingText
-                settle()
-                return wasText
+                applyOnTouchOutside(x, y, unit, thenUseTool = target !is FloatingText)
+                return true
             }
         }
+        val newCorner = points != null && !inside && near.second > 24 * unit
         var drag: Floating.Drag? = null
         onMove = move@{ px, py ->
             if (drag == null) {
@@ -942,10 +995,28 @@ class Editor(private val app: Application) : AndroidViewModel(app) {
             changed()
         }
         onEnd = { cancelled ->
+            if (cancelled && newCorner) points!!.points.removeAt(index)
             if (drag == null && !cancelled && target is FloatingText) editingText = true
             changed()
         }
         return true
+    }
+
+    /**
+     * Touching beside a hovering object applies it and goes on with the tool. This waits until the finger
+     * moves or lifts, because the touch may turn out to be the start of a two-finger zoom.
+     */
+    private fun applyOnTouchOutside(x: Float, y: Float, unit: Float, thenUseTool: Boolean) {
+        fun proceed() {
+            onMove = null
+            onEnd = null
+            settle()
+            if (thenUseTool) startTool(x, y, unit)
+        }
+        onMove = { px, py ->
+            if (hypot(px - x, py - y) >= 3 * unit) { proceed(); onMove?.invoke(px, py) }
+        }
+        onEnd = { cancelled -> if (!cancelled) { proceed(); pointerUp(false) } }
     }
 
     private fun startStroke(x: Float, y: Float) {

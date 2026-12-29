@@ -138,7 +138,7 @@ fun TopBar(editor: Editor, actions: Actions) {
             Item("Flip horizontal", R.drawable.ic_flip) { editor.flip(true) }
             Item("Flip vertical", R.drawable.ic_swap_vert) { editor.flip(false) }
             HorizontalDivider()
-            Item("Adjust photo", R.drawable.ic_tune) { actions.show(Panel.ADJUST) }
+            Item("Adjust photo", R.drawable.ic_tune) { editor.startAdjusting() }
             Item("Invert colours", R.drawable.ic_invert_colors) { editor.invertColors() }
             Item("Black and white", R.drawable.ic_image) { editor.blackAndWhite() }
             Item("Clear picture", R.drawable.ic_delete) { editor.clearImage() }

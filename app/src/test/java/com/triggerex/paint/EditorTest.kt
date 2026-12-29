@@ -182,7 +182,9 @@ class EditorTest {
         touch(100 to 100, 200 to 100)
         assertEquals(Color.WHITE, ed.doc.state.layers[0].bitmap.getPixel(150, 100))
         assertEquals(Color.RED, bitmap.getPixel(150, 100))
-        ed.applyAdjustments(Adjustments(effect = Adjustments.Effect.INVERT)); settleDown()
+        ed.startAdjusting()
+        ed.previewAdjustments(Adjustments(effect = Adjustments.Effect.INVERT))
+        ed.finishAdjusting(true); settleDown()
         assertEquals(Color.CYAN, bitmap.getPixel(150, 100))
         assertEquals(0, bitmap.getPixel(10, 10))
         ed.mergeDown(); settleDown()
@@ -198,10 +200,60 @@ class EditorTest {
     @Test fun adjustmentsApplyOnlyToTheSelection() {
         ed.chooseTool(Tool.SELECT)
         touch(50 to 50, 100 to 100)
+        ed.startAdjusting()
         ed.previewAdjustments(Adjustments(effect = Adjustments.Effect.INVERT))
-        ed.applyAdjustments(Adjustments(effect = Adjustments.Effect.INVERT)); settleDown()
+        ed.finishAdjusting(false)
+        ed.startAdjusting()
+        ed.previewAdjustments(Adjustments(effect = Adjustments.Effect.INVERT))
+        ed.finishAdjusting(true); settleDown()
         ed.settle()
         assertEquals(Color.BLACK, bitmap.getPixel(75, 75))
         assertEquals(Color.WHITE, bitmap.getPixel(150, 150))
+    }
+
+    @Test fun zoomingDoesNotApplyWhatIsBeingPlaced() {
+        ed.chooseShape(ShapeKind.RECTANGLE)
+        touch(50 to 50, 100 to 100)
+        ed.pointerDown(300f, 200f, 1f)
+        ed.pointerUp(cancelled = true)
+        assertNotNull(ed.floating)
+        assertFalse(ed.doc.canUndo)
+
+        ed.chooseShape(ShapeKind.POLYGON)
+        touch(100 to 100, 200 to 100)
+        ed.pointerDown(300f, 250f, 1f)
+        ed.pointerUp(cancelled = true)
+        assertEquals(2, (ed.floating as FloatingPoints).points.size)
+    }
+
+    @Test fun drawingBesideAShapeAppliesItAndStartsTheNext() {
+        ed.chooseShape(ShapeKind.RECTANGLE)
+        touch(50 to 50, 100 to 100)
+        touch(200 to 200, 260 to 260)
+        assertTrue(ed.doc.canUndo)
+        assertEquals(230f, (ed.floating as Box).cx, 0.5f)
+    }
+
+    @Test fun leavingAsksOnlyWhenThereIsUnsavedWork() {
+        ed.leave(Leave.NEW)
+        assertNotNull(ed.leaving)
+        ed.leaveHandled()
+        redBlock()
+        ed.leave(Leave.TAKE_PHOTO)
+        assertNull(ed.leaving)
+        assertNotNull(ed.askingToLeave)
+        ed.answerLeave(save = false) {}
+        assertEquals(Leave.TAKE_PHOTO, ed.leaving?.action)
+    }
+
+    @Test fun unsavedWorkComesBackAfterTheAppIsClosed() {
+        redBlock()
+        ed.autosave()
+        val again = Editor(ApplicationProvider.getApplicationContext())
+        ed = again
+        settleDown()
+        assertEquals(Color.RED, bitmap.getPixel(75, 75))
+        assertTrue(ed.isDirty)
+        assertFalse(ed.showWelcome)
     }
 }

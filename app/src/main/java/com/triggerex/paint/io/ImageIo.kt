@@ -93,8 +93,15 @@ object ImageIo {
     }
 
     fun writeTo(context: Context, uri: Uri, state: DocState, format: SaveFormat) {
-        val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Cannot write to this location")
-        out.buffered().use { encode(state, format, it) }
+        // Encode first: opening the target empties it, and a failure after that would destroy the last good save.
+        val temp = File.createTempFile("save", null, context.cacheDir)
+        try {
+            temp.outputStream().buffered().use { encode(state, format, it) }
+            val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Cannot write to this location")
+            out.use { o -> temp.inputStream().use { it.copyTo(o) } }
+        } finally {
+            temp.delete()
+        }
     }
 
     /** Adds a new picture to the gallery, in Pictures/Paint. Needs no permission from Android 10 on. */
@@ -113,7 +120,7 @@ object ImageIo {
         try {
             writeTo(context, uri, state, format)
             resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             resolver.delete(uri, null, null)
             throw e
         }

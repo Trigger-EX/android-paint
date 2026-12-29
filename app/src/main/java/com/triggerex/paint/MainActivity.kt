@@ -22,7 +22,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) incoming = pictureIn(intent)
+        // Reopening from Recents delivers the old "edit this picture" request again; it was handled long ago.
+        val fromRecents = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromRecents) incoming = pictureIn(intent)
         setContent {
             PaintTheme {
                 PaintApp(editor, incoming) { incoming = null }

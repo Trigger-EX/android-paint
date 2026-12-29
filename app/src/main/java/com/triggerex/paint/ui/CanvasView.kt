@@ -308,7 +308,7 @@ class CanvasView(context: Context, private val editor: Editor) : View(context), 
                 downAt = e.eventTime
                 lastX = e.x
                 lastY = e.y
-                if (editor.tool == Tool.PAN) mode = Mode.PAN else {
+                if (editor.tool == Tool.PAN || editor.adjusting != null) mode = Mode.PAN else {
                     mode = Mode.DRAW
                     editor.pointerDown(toDocX(e.x), toDocY(e.y), dp / zoom)
                 }
