@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.Paint" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#181C22</item>
+    </style>
+</resources>
